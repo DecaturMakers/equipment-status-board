@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+
+{% block title %}Review Reservation Series - Equipment Status Board{% endblock %}
+
+{% block content %}
+{% include 'components/_admin_nav.html' %}
+<div class="row justify-content-center">
+    <div class="col-lg-8">
+        <h1 class="h3 mb-3">Review Reservation Series</h1>
+        <dl class="row">
+            <dt class="col-sm-4">Equipment</dt>
+            <dd class="col-sm-8">
+                {% if series.all_equipment %}
+                All equipment ({{ preview.covered_equipment|length }} currently reservable). Equipment enabled later will inherit this hold.
+                {% else %}{{ preview.covered_equipment[0].name }}{% endif %}
+            </dd>
+            <dt class="col-sm-4">Reserved for</dt><dd class="col-sm-8">{{ owner.display_name if owner else "Admin hold" }}</dd>
+            <dt class="col-sm-4">Schedule</dt><dd class="col-sm-8">{{ preview.summary }} Eastern Time</dd>
+            <dt class="col-sm-4">Duration</dt><dd class="col-sm-8">{{ series.duration_minutes|format_duration }}</dd>
+            <dt class="col-sm-4">Note</dt><dd class="col-sm-8 text-break">{{ series.notes }}</dd>
+        </dl>
+        {% if preview.samples %}
+        <h2 class="h5">Upcoming dates</h2>
+        <ul>{% for occurrence in preview.samples %}<li>{{ local_time(occurrence.starts_at).strftime("%a, %Y-%m-%d at %I:%M %p %Z") }}</li>{% endfor %}</ul>
+        {% endif %}
+        {% if series.pattern == "monthly_by_date" %}<p>Short months use the last day of the month.</p>{% endif %}
+        {% if series.pattern == "monthly_by_weekday" %}<p>When a month has no fifth matching weekday, the last matching weekday is used.</p>{% endif %}
+        <p>Occurrences are skipped when daylight saving time makes the start time ambiguous or nonexistent.</p>
+        {% if preview.hard_errors %}
+        <div class="alert alert-danger" role="alert">
+            <ul class="mb-0">{% for error in preview.hard_errors %}<li>{{ error.message }}</li>{% endfor %}</ul>
+        </div>
+        {% endif %}
+        <form method="POST" action="{{ url_for('admin.confirm_series') }}" data-submit-once>
+            {{ form.hidden_tag() }}
+            {% if preview.warnings %}
+            <fieldset class="mb-3">
+                <legend class="h5">Policy warnings</legend>
+                <ul>
+                    {% for warning in preview.warnings %}
+                    <li>{{ warning.violation.message }}
+                        <ul>{% for id in warning.equipment_ids %}<li>{{ equipment_names[id] }}</li>{% endfor %}</ul>
+                    </li>
+                    {% endfor %}
+                </ul>
+                <label><input type="checkbox" name="acknowledge_warnings" value="yes"> Acknowledge policy warnings</label>
+            </fieldset>
+            {% endif %}
+            {% if concrete_conflicts %}
+            <fieldset class="mb-3">
+                <legend class="h5">Existing bookings</legend>
+                {% if series.all_equipment %}<p>Skipping a date releases every item for that occurrence.</p>{% endif %}
+                {% for day, conflicts in concrete_conflicts.items() %}
+                <div class="mb-3">
+                    <label class="form-label" for="decision-{{ day }}">Occurrence on {{ day }}</label>
+                    <ul>
+                        {% for conflict in conflicts %}
+                        <li>{{ conflict.equipment_name }} · Reservation #{{ conflict.reservation_id }}
+                            · {{ local_time(conflict.starts_at).strftime("%Y-%m-%d %I:%M %p %Z") }}
+                            to {{ local_time(conflict.ends_at).strftime("%I:%M %p %Z") }}
+                            {% if conflict.conditional %}(applies if this equipment becomes reservable){% endif %}
+                        </li>
+                        {% endfor %}
+                    </ul>
+                    <select class="form-select" id="decision-{{ day }}" name="decision-{{ day }}" required>
+                        <option value="">Choose an action</option>
+                        <option value="skip">Skip this date</option>
+                        <option value="approve">Approve these overlaps</option>
+                    </select>
+                </div>
+                {% endfor %}
+            </fieldset>
+            {% endif %}
+            {% if preview.series_conflicts %}
+            <fieldset class="mb-3">
+                <legend class="h5">Standing overlaps</legend>
+                {% for conflict in preview.series_conflicts %}
+                <div class="form-check mb-2">
+                    <input class="form-check-input" type="checkbox" name="approve_series" value="{{ conflict.other_series_id }}" id="approve-{{ conflict.other_series_id }}">
+                    <label class="form-check-label" for="approve-{{ conflict.other_series_id }}">
+                        Approve overlaps with series #{{ conflict.other_series_id }} on {{ conflict.equipment_name or "all equipment" }}.
+                        {{ conflict.other_series_summary }}. First overlap on {{ conflict.candidate_occurrence.original_local_date }}.
+                        {% if conflict.conditional %}Applies if this equipment becomes reservable.{% endif %}
+                    </label>
+                </div>
+                {% endfor %}
+            </fieldset>
+            {% endif %}
+            {% if not preview.hard_errors %}{{ form.submit(class="btn btn-primary") }}{% endif %}
+            <a class="btn btn-outline-secondary" href="{{ url_for('admin.create_reservation') }}">Cancel</a>
+        </form>
+    </div>
+</div>
+{% endblock %}

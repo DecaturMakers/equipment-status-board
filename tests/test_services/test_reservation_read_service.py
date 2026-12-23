@@ -1,10 +1,12 @@
 """Tests for public and administrative reservation read models."""
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time
+from uuid import uuid4
 
 from sqlalchemy import event
 
 from esb.extensions import db as _db
+from esb.models import ReservationSeries
 from esb.services import reservation_read_service
 from esb.utils.timezones import MAKERSPACE_TIMEZONE
 from tests.reservation_helpers import (
@@ -82,6 +84,31 @@ class TestPublicCalendarData:
         )
 
         assert data["startDate"] == "2026-06-14"
+
+
+class TestPublicDisplayWindow:
+    def test_public_pages_show_bookings_90_days_ahead_despite_shorter_booking_window(
+        self, app, make_equipment, staff_user,
+    ):
+        tool = make_equipment(name="Window Tool")
+        _settings(tool, slug="window-tool", max_advance=14 * 24 * 60)
+        _db.session.add(ReservationSeries(
+            equipment_id=tool.id, reservation_type="admin_hold", notes="Monthly class",
+            starts_on=date(2026, 7, 1), start_time=time(18), duration_minutes=60,
+            pattern="monthly_by_date", confirmation_key=str(uuid4()), created_by_user_id=staff_user.id,
+        ))
+        _reservation(tool, staff_user, starts_at=datetime(2026, 8, 20, 22), ends_at=datetime(2026, 8, 20, 23))
+        _db.session.commit()
+        now = datetime(2026, 6, 15, 12, tzinfo=UTC)
+
+        calendar = reservation_read_service.get_public_calendar_data(now=now)
+        availability = reservation_read_service.get_public_availability(now=now)
+
+        # Sept 13 is 90 days out: July 1, Aug 1, Sept 1 and the one-off Aug 20 show; Oct 1 does not.
+        assert [event["start"][:10] for event in calendar["events"]] == [
+            "2026-07-01", "2026-08-01", "2026-08-20", "2026-09-01",
+        ]
+        assert len(availability["equipment"][0]["reservations"]) == 4
 
 
 class TestAdminReservationReadModelQueries:

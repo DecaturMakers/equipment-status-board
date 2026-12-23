@@ -24,6 +24,10 @@ class ValidationError(ESBError):
     """Raised when input validation fails."""
 
 
+class InvalidLocalTime(ValidationError):
+    """Raised for a local time in a daylight-saving gap or fold."""
+
+
 class AreaNotFound(ESBError):
     """Raised when an area lookup fails (does not exist)."""
 

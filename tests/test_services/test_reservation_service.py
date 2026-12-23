@@ -1014,7 +1014,7 @@ class TestReservationMutationLogging:
         assert "Private reservation details" not in json.dumps(entries)
 
 
-class TestListUserUpcomingReservations:
+class TestListUserReservationPage:
     def test_returns_only_active_future_reservations(
         self, app, make_equipment, staff_user, monkeypatch,
     ):
@@ -1038,7 +1038,7 @@ class TestListUserUpcomingReservations:
             status='canceled',
         )
 
-        reservations = reservation_read_service.list_user_upcoming_reservations(staff_user.id)
+        reservations = reservation_read_service.list_user_reservation_page(staff_user.id, None).reservations
 
         assert reservations == [future]
 
@@ -1058,10 +1058,10 @@ class TestListUserUpcomingReservations:
         _db.session.add(reservation)
         _db.session.commit()
 
-        assert reservation_read_service.list_user_upcoming_reservations(
+        assert reservation_read_service.list_user_reservation_page(
             staff_user.id,
             'U-LINKED-LATER',
-        ) == [reservation]
+        ).reservations == [reservation]
 
 
 class TestGetUserReservation:

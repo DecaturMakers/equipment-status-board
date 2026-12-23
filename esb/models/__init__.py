@@ -17,11 +17,13 @@ from esb.models.pending_notification import PendingNotification
 from esb.models.repair_record import RepairRecord
 from esb.models.repair_timeline_entry import RepairTimelineEntry
 from esb.models.reservation import Reservation
+from esb.models.reservation_series import ReservationOccurrenceException, ReservationSeries
 from esb.models.user import User
 
 __all__ = [
     'AppConfig', 'Area', 'AuditLog', 'Document', 'Equipment', 'EquipmentNote',
     'EquipmentReservationSettings', 'ExternalLink', 'MachineActivityEvent',
     'MachineStatus', 'PendingNotification',
-    'RepairRecord', 'RepairTimelineEntry', 'Reservation', 'User',
+    'RepairRecord', 'RepairTimelineEntry', 'Reservation', 'ReservationOccurrenceException',
+    'ReservationSeries', 'User',
 ]

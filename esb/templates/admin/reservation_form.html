@@ -49,6 +49,23 @@
                 <div class="col-md-6">
                     {{ duration_field(form.duration_minutes) }}
                 </div>
+                {% if form.allow_repeat %}
+                <div class="col-md-6">
+                    {{ form.repeat_pattern.label(class="form-label") }}
+                    {{ form.repeat_pattern(class="form-select" ~ (" is-invalid" if form.repeat_pattern.errors else "")) }}
+                    {% for error in form.repeat_pattern.errors %}<div class="invalid-feedback">{{ error }}</div>{% endfor %}
+                </div>
+                <div class="col-md-6" data-repeat-field>
+                    {{ form.repeat_end.label(class="form-label") }}
+                    {{ form.repeat_end(class="form-select" ~ (" is-invalid" if form.repeat_end.errors else "")) }}
+                    {% for error in form.repeat_end.errors %}<div class="invalid-feedback">{{ error }}</div>{% endfor %}
+                </div>
+                <div class="col-md-6" data-repeat-date>
+                    {{ form.repeats_through.label(class="form-label") }}
+                    {{ form.repeats_through(class="form-control" ~ (" is-invalid" if form.repeats_through.errors else "")) }}
+                    {% for error in form.repeats_through.errors %}<div class="invalid-feedback">{{ error }}</div>{% endfor %}
+                </div>
+                {% endif %}
                 <div class="col-12">
                     <label class="form-label" for="notes">Note</label>
                     {{ form.notes(class="form-control" ~ (" is-invalid" if form.notes.errors else ""), rows="3") }}
@@ -69,8 +86,34 @@
 (() => {
     const type = document.getElementById('reservation_type');
     const member = document.querySelector('[data-member-reservation-field]');
-    const update = () => { member.classList.toggle('d-none', type.value === 'admin_hold'); };
+    const pattern = document.getElementById('repeat_pattern');
+    const end = document.getElementById('repeat_end');
+    const date = document.getElementById('start_date');
+    const equipment = document.getElementById('equipment_id');
+    const all = equipment?.querySelector('option[value="0"]');
+    const update = () => {
+        member.classList.toggle('d-none', type.value === 'admin_hold');
+        if (!pattern) return;
+        const repeats = pattern.value !== 'none';
+        const showAll = repeats && type.value === 'admin_hold';
+        if (all) {
+            all.hidden = !showAll;
+            all.disabled = !showAll;
+            if (!showAll && equipment.value === '0') equipment.selectedIndex = 0;
+        }
+        document.querySelector('[data-repeat-field]').classList.toggle('d-none', !repeats);
+        document.querySelector('[data-repeat-date]').classList.toggle('d-none', !repeats || end.value !== 'through_date');
+        if (date.value) {
+            const first = new Date(date.value + 'T12:00:00');
+            const weekday = first.toLocaleDateString('en-US', {weekday: 'long'});
+            const ordinal = ['first', 'second', 'third', 'fourth', 'fifth'][Math.floor((first.getDate() - 1) / 7)];
+            pattern.querySelector('[value="weekly"]').textContent = `Weekly on ${weekday}`;
+            pattern.querySelector('[value="monthly_by_date"]').textContent = `Monthly on the ${first.getDate()}`;
+            pattern.querySelector('[value="monthly_by_weekday"]').textContent = `Monthly on the ${ordinal} ${weekday}`;
+        }
+    };
     type.addEventListener('change', update);
+    [pattern, end, date].forEach(field => field?.addEventListener('change', update));
     update();
 })();
 </script>

@@ -28,6 +28,18 @@ def _resolve_actor(client, slack_user_id, resolve_reservation_owner):
     return user, display_name, None
 
 
+def _owned_booking(body, esb_user, slack_user_id):
+    from esb.services import reservation_read_service
+    from esb.utils.exceptions import ValidationError
+    from esb.utils.reservation_refs import parse_reservation_reference
+
+    try:
+        reference = parse_reservation_reference(body["actions"][0]["value"])
+    except ValidationError:
+        return None
+    return reservation_read_service.get_user_reservation(reference, esb_user.id if esb_user else None, slack_user_id)
+
+
 def register_reservation_handlers(bolt_app, app, *, ensure_app_context, resolve_reservation_owner):
     """Register only the reservation Slack commands, actions, and submissions."""
 
@@ -221,12 +233,11 @@ def register_reservation_handlers(bolt_app, app, *, ensure_app_context, resolve_
                 ),
             )
 
-    @bolt_app.action('reservation_view_mine')
-    def handle_reservation_view_mine(ack, body, client):
-        ack()
+    def show_my_reservations(body, client, cursor=None):
         with ensure_app_context(app):
             from esb.services import reservation_read_service
             from esb.slack.reservation_forms import build_my_reservations_modal
+            from esb.utils.exceptions import ValidationError
 
             slack_user_id = body['user']['id']
             esb_user, _display_name, error = _resolve_actor(
@@ -237,14 +248,29 @@ def register_reservation_handlers(bolt_app, app, *, ensure_app_context, resolve_
             if error:
                 _update_error_modal(client, body, error)
                 return
-            reservations = reservation_read_service.list_user_upcoming_reservations(
-                esb_user.id if esb_user else None,
-                slack_user_id,
-            )
+            try:
+                page = reservation_read_service.list_user_reservation_page(
+                    esb_user.id if esb_user else None, slack_user_id, cursor=cursor,
+                )
+            except ValidationError as error:
+                _update_error_modal(client, body, str(error))
+                return
             client.views_update(
                 view_id=body['view']['id'],
-                view=build_my_reservations_modal(reservations),
+                view=build_my_reservations_modal(page.reservations, previous=page.previous, next_page=page.next),
             )
+
+    @bolt_app.action('reservation_view_mine')
+    @bolt_app.action('reservation_cancel_keep')
+    def handle_reservation_view_mine(ack, body, client):
+        ack()
+        show_my_reservations(body, client)
+
+    @bolt_app.action('reservation_mine_previous')
+    @bolt_app.action('reservation_mine_next')
+    def handle_reservation_mine_page(ack, body, client):
+        ack()
+        show_my_reservations(body, client, body["actions"][0]["value"])
 
     @bolt_app.action('reservation_reserve_another')
     def handle_reservation_reserve_another(ack, body, client):
@@ -270,7 +296,6 @@ def register_reservation_handlers(bolt_app, app, *, ensure_app_context, resolve_
     def handle_reservation_cancel_start(ack, body, client):
         ack()
         with ensure_app_context(app):
-            from esb.services import reservation_read_service
             from esb.slack.reservation_forms import build_cancel_reservation_modal
 
             slack_user_id = body['user']['id']
@@ -282,12 +307,7 @@ def register_reservation_handlers(bolt_app, app, *, ensure_app_context, resolve_
             if error:
                 _update_error_modal(client, body, error)
                 return
-            reservation_id = int(body['actions'][0]['value'])
-            reservation = reservation_read_service.get_user_reservation(
-                reservation_id,
-                esb_user.id if esb_user else None,
-                slack_user_id,
-            )
+            reservation = _owned_booking(body, esb_user, slack_user_id)
             if reservation is None or reservation.status != 'active':
                 _update_error_modal(
                     client,
@@ -301,36 +321,12 @@ def register_reservation_handlers(bolt_app, app, *, ensure_app_context, resolve_
                 view=build_cancel_reservation_modal(reservation),
             )
 
-    @bolt_app.action('reservation_cancel_keep')
-    def handle_reservation_cancel_keep(ack, body, client):
-        ack()
-        with ensure_app_context(app):
-            from esb.services import reservation_read_service
-            from esb.slack.reservation_forms import build_my_reservations_modal
-
-            slack_user_id = body['user']['id']
-            esb_user, _display_name, error = _resolve_actor(
-                client,
-                slack_user_id,
-                resolve_reservation_owner,
-            )
-            if error:
-                _update_error_modal(client, body, error)
-                return
-            reservations = reservation_read_service.list_user_upcoming_reservations(
-                esb_user.id if esb_user else None,
-                slack_user_id,
-            )
-            client.views_update(
-                view_id=body['view']['id'],
-                view=build_my_reservations_modal(reservations),
-            )
-
     @bolt_app.action('reservation_cancel_confirm')
     def handle_reservation_cancel_confirm(ack, body, client):
         ack()
         with ensure_app_context(app):
-            from esb.services import reservation_read_service, reservation_service
+            from esb.services import reservation_series_actions, reservation_service
+            from esb.services.reservation_occurrences import GeneratedReservation
             from esb.slack.reservation_forms import build_reservation_canceled_modal
             from esb.utils.exceptions import ValidationError
 
@@ -343,12 +339,7 @@ def register_reservation_handlers(bolt_app, app, *, ensure_app_context, resolve_
             if error:
                 _update_error_modal(client, body, error)
                 return
-            reservation_id = int(body['actions'][0]['value'])
-            reservation = reservation_read_service.get_user_reservation(
-                reservation_id,
-                esb_user.id if esb_user else None,
-                slack_user_id,
-            )
+            reservation = _owned_booking(body, esb_user, slack_user_id)
             if reservation is None:
                 _update_error_modal(
                     client,
@@ -358,12 +349,15 @@ def register_reservation_handlers(bolt_app, app, *, ensure_app_context, resolve_
                 return
 
             try:
-                canceled = reservation_service.cancel_reservation(
-                    reservation.id,
-                    esb_user.id if esb_user else None,
-                    actor_slack_user_id=slack_user_id,
-                    require_owner=True,
-                )
+                if isinstance(reservation, GeneratedReservation):
+                    canceled = reservation_series_actions.cancel_generated_reservation(
+                        reservation.reference, esb_user.id, require_owner=True,
+                    )
+                else:
+                    canceled = reservation_service.cancel_reservation(
+                        reservation.id, esb_user.id if esb_user else None,
+                        actor_slack_user_id=slack_user_id, require_owner=True,
+                    )
             except ValidationError as e:
                 _update_error_modal(client, body, str(e))
                 return

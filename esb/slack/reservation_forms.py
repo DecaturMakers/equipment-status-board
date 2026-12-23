@@ -1,6 +1,6 @@
 """Block Kit builders for Slack reservation flows."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 
 from esb.utils.timezones import MAKERSPACE_TIMEZONE
 
@@ -64,11 +64,14 @@ def _booked_ranges_by_day(item, now, days=3):
     ranges_by_day = {today + timedelta(days=offset): [] for offset in range(days)}
 
     for reservation in item['reservations']:
-        reservation_start = datetime.fromisoformat(reservation['starts_at']).astimezone(local_tz)
-        reservation_end = datetime.fromisoformat(reservation['ends_at']).astimezone(local_tz)
-        day = reservation_start.date()
-        if day in ranges_by_day:
-            ranges_by_day[day].append((reservation_start, reservation_end))
+        reservation_start = datetime.fromisoformat(reservation['starts_at']).astimezone(UTC)
+        reservation_end = datetime.fromisoformat(reservation['ends_at']).astimezone(UTC)
+        for day, ranges in ranges_by_day.items():
+            day_start = datetime.combine(day, time.min, local_tz).astimezone(UTC)
+            day_end = datetime.combine(day + timedelta(days=1), time.min, local_tz).astimezone(UTC)
+            start, end = max(reservation_start, day_start), min(reservation_end, day_end)
+            if start < end:
+                ranges.append((start, end))
 
     for ranges in ranges_by_day.values():
         ranges.sort()
@@ -218,8 +221,10 @@ def build_reservation_availability_modal(item, now=None):
     else:
         for offset, (day, booked_ranges) in enumerate(booked_ranges_by_day.items()):
             range_text = '\n'.join(
-                _format_booked_range(start, end) for start, end in booked_ranges
+                _format_booked_range(start, end) for start, end in booked_ranges[:50]
             ) or 'No existing reservations'
+            if len(booked_ranges) > 50:
+                range_text += '\nMore bookings appear on the availability calendar.'
             blocks.append(
                 {
                     'type': 'section',
@@ -538,7 +543,7 @@ def build_reservation_unavailable_modal(equipment_id, equipment_name, error_mess
     }
 
 
-def build_my_reservations_modal(reservations):
+def build_my_reservations_modal(reservations, *, previous=None, next_page=None):
     """Build the Flow 4 modal listing a user's upcoming reservations."""
     blocks = []
 
@@ -583,11 +588,16 @@ def build_my_reservations_modal(reservations):
             }
         )
 
+    navigation = []
+    if previous:
+        navigation.append(_button("Previous", "reservation_mine_previous", previous))
+    if next_page:
+        navigation.append(_button("Next", "reservation_mine_next", next_page))
     blocks.append(
         {
             'type': 'actions',
             'block_id': 'reservation_mine_actions_block',
-            'elements': [
+            'elements': navigation + [
                 _button(
                     'Reserve another tool',
                     'reservation_reserve_another',

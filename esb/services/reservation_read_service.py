@@ -2,9 +2,10 @@
 
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from itertools import islice
 from typing import TypedDict
 
-from sqlalchemy import or_
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import joinedload
 
 from esb.extensions import db
@@ -18,8 +19,16 @@ from esb.models.reservation import (
     RESERVATION_STATUS_CANCELED,
     Reservation,
 )
+from esb.models.reservation_series import ReservationOccurrenceException, ReservationSeries
 from esb.models.user import User
+from esb.services.reservation_occurrences import (
+    GeneratedReservation, get_generated_reservation, list_effective_reservations, load_excluded_dates,
+)
+from esb.services.reservation_recurrence import ScheduledOccurrence, iter_occurrences, scheduled_occurrence_on
 from esb.utils.exceptions import ValidationError
+from esb.utils.reservation_refs import (
+    ReservationReference, SeriesOccurrenceRef, format_reservation_reference, parse_reservation_reference,
+)
 from esb.utils.timezones import (
     local_date_range_to_utc,
     to_utc_naive,
@@ -30,6 +39,8 @@ from esb.utils.timezones import (
 ACTIVE_STATUS = RESERVATION_STATUS_ACTIVE
 CANCELED_STATUS = RESERVATION_STATUS_CANCELED
 ADMIN_RESERVATION_DEFAULT_HISTORY_DAYS = 14
+# Public pages show admin-placed and recurring bookings beyond the member booking window.
+PUBLIC_CALENDAR_DISPLAY_WINDOW = timedelta(days=90)
 ADMIN_RESERVATION_MAX_HISTORY_DAYS = 90
 ADMIN_RESERVATION_PAGE_SIZE = 25
 
@@ -40,8 +51,8 @@ def _utc_now() -> datetime:
 
 
 class AdminReservationRow(TypedDict):
-    id: int
-    equipment_id: int
+    id: int | str
+    equipment_id: int | None
     equipment: str
     area: str
     equipment_archived: bool
@@ -63,6 +74,9 @@ class AdminReservationRow(TypedDict):
     override_codes: list[str]
     note: str
     calendar_label: str
+    occurrence_reference: str | None
+    cutoff_reference: str | None
+    can_edit: bool
 
 
 class AdminPagination(TypedDict):
@@ -111,11 +125,10 @@ class AdminReservationFilters:
         return values
 
 
-def list_reservable_equipment() -> list[Equipment]:
+def list_reservable_equipment(*, for_update: bool = False) -> list[Equipment]:
     """Return non-archived equipment with enabled reservation settings."""
-    return list(
-        db.session.execute(
-            db.select(Equipment)
+    query = (
+        db.select(Equipment)
             .join(EquipmentReservationSettings)
             .options(joinedload(Equipment.reservation_settings))
             .filter(
@@ -123,10 +136,15 @@ def list_reservable_equipment() -> list[Equipment]:
                 EquipmentReservationSettings.reservations_enabled.is_(True),
             )
             .order_by(Equipment.name)
-        )
-        .scalars()
-        .all()
     )
+    if for_update:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    return list(db.session.scalars(query))
+
+
+def _public_display_window(settings: EquipmentReservationSettings) -> timedelta:
+    """Show bookings at least this far ahead, even past the member booking window."""
+    return max(PUBLIC_CALENDAR_DISPLAY_WINDOW, timedelta(minutes=settings.max_advance_notice_minutes))
 
 
 def get_admin_reservation_creation_options() -> dict[str, list]:
@@ -140,11 +158,20 @@ def get_admin_reservation_creation_options() -> dict[str, list]:
 
 
 def get_user_reservation(
-    reservation_id: int,
+    reservation_id: ReservationReference,
     user_id: int | None,
     slack_user_id: str | None = None,
-) -> Reservation | None:
-    """Return a reservation only when either supplied identity owns it."""
+) -> Reservation | GeneratedReservation | None:
+    """Return a reservation only when either supplied identity owns it.
+
+    Series occurrences belong to ESB accounts only and must not have ended.
+    """
+    if isinstance(reservation_id, SeriesOccurrenceRef):
+        try:
+            book = get_generated_reservation(reservation_id)
+        except ValidationError:
+            return None
+        return book if user_id is not None and book.user_id == user_id and book.ends_at > _utc_now() else None
     owner_filters = _owner_filters(user_id, slack_user_id)
     if not owner_filters:
         return None
@@ -153,26 +180,96 @@ def get_user_reservation(
     ).scalar_one_or_none()
 
 
-def list_user_upcoming_reservations(
-    user_id: int | None,
-    slack_user_id: str | None = None,
-) -> list[Reservation]:
-    """Return active future reservations owned by either supplied identity."""
-    owner_filters = _owner_filters(user_id, slack_user_id)
-    if not owner_filters:
-        return []
-    return list(
-        db.session.execute(
-            db.select(Reservation)
-            .filter(
-                or_(*owner_filters),
-                Reservation.status == ACTIVE_STATUS,
-                Reservation.ends_at > _utc_now(),
+@dataclass(frozen=True)
+class UserReservationPage:
+    reservations: list[Reservation | GeneratedReservation]
+    previous: str | None = None
+    next: str | None = None
+
+
+def _page_key(starts_at: datetime, reference: ReservationReference) -> tuple[datetime, bool, int]:
+    generated = isinstance(reference, SeriesOccurrenceRef)
+    return starts_at, generated, reference.series_id if generated else reference
+
+
+def list_user_reservation_page(
+    user_id: int | None, slack_user_id: str | None, *, cursor: str | None = None, page_size: int = 12,
+) -> UserReservationPage:
+    """Page upcoming bookings by UTC start and booking identity."""
+    owners = _owner_filters(user_id, slack_user_id)
+    if not owners:
+        return UserReservationPage([])
+    backwards = False
+    boundary = None
+    if cursor:
+        try:
+            direction, start, reference = cursor.split("|", 2)
+            starts_at = datetime.fromisoformat(start)
+            if direction not in ("next", "previous") or starts_at.tzinfo is not None:
+                raise ValueError
+            backwards = direction == "previous"
+            boundary = _page_key(starts_at, parse_reservation_reference(reference))
+        except (ValueError, ValidationError) as error:
+            raise ValidationError("Invalid reservation page.") from error
+
+    now = _utc_now()
+    query = db.select(Reservation).options(joinedload(Reservation.equipment)).where(
+        or_(*owners), Reservation.status == ACTIVE_STATUS, Reservation.ends_at > now,
+    )
+    if boundary:
+        start, generated, id_value = boundary
+        same_start = Reservation.starts_at == start
+        if backwards:
+            tie = same_start if generated else and_(same_start, Reservation.id < id_value)
+            query = query.where(or_(Reservation.starts_at < start, tie))
+        else:
+            tie = False if generated else and_(same_start, Reservation.id > id_value)
+            query = query.where(or_(Reservation.starts_at > start, tie))
+    order = (
+        (Reservation.starts_at.desc(), Reservation.id.desc()) if backwards
+        else (Reservation.starts_at, Reservation.id)
+    )
+    entries = [
+        (_page_key(book.starts_at, book.id), book)
+        for book in db.session.scalars(query.order_by(*order).limit(page_size + 1))
+    ]
+    if user_id is not None:
+        rules = list(db.session.scalars(
+            db.select(ReservationSeries).where(ReservationSeries.user_id == user_id)
+            .options(joinedload(ReservationSeries.equipment))
+        ))
+        excluded = load_excluded_dates({rule.id for rule in rules})
+        first, end = now, datetime.max
+        if boundary:
+            if backwards:
+                end = boundary[0] + min(timedelta(microseconds=1), datetime.max - boundary[0])
+            else:
+                first = max(now, boundary[0])
+        for rule in rules:
+            eligible = (
+                (key, GeneratedReservation(rule, occurrence))
+                for occurrence in iter_occurrences(
+                    rule, first, end, excluded_dates=excluded.get(rule.id, ()), reverse=backwards,
+                )
+                if (key := (occurrence.starts_at, True, rule.id))
+                and (boundary is None or (key < boundary if backwards else key > boundary))
             )
-            .order_by(Reservation.starts_at)
-        )
-        .scalars()
-        .all()
+            entries.extend(islice(eligible, page_size + 1))
+    entries.sort(key=lambda item: item[0], reverse=backwards)
+    has_more = len(entries) > page_size
+    books = [book for _, book in entries[:page_size]]
+    if backwards:
+        books.reverse()
+    if not books:
+        return UserReservationPage([])
+
+    def make_cursor(direction, book):
+        return f"{direction}|{book.starts_at.isoformat()}|{book.id}"
+
+    return UserReservationPage(
+        books,
+        previous=make_cursor("previous", books[0]) if (has_more if backwards else cursor) else None,
+        next=make_cursor("next", books[-1]) if (cursor if backwards else has_more) else None,
     )
 
 
@@ -207,9 +304,9 @@ def get_public_availability(now=None) -> dict:
 
     for equipment in list_reservable_equipment():
         settings = equipment.reservation_settings
-        window_end = now_utc + timedelta(minutes=settings.max_advance_notice_minutes)
-        reservations = _active_reservations_for_window(
-            equipment.id,
+        window_end = now_utc + _public_display_window(settings)
+        reservations = list_effective_reservations(
+            equipment,
             now_utc,
             window_end,
         )
@@ -249,9 +346,9 @@ def get_public_calendar_data(now=None) -> dict:
     events = []
     for equipment in list_reservable_equipment():
         settings = equipment.reservation_settings
-        window_end = now_utc + timedelta(minutes=settings.max_advance_notice_minutes)
-        reservations = _active_reservations_for_window(
-            equipment.id,
+        window_end = now_utc + _public_display_window(settings)
+        reservations = list_effective_reservations(
+            equipment,
             now_utc,
             window_end,
         )
@@ -267,7 +364,11 @@ def get_public_calendar_data(now=None) -> dict:
             ends_at = utc_naive_to_local(reservation.ends_at).replace(tzinfo=None)
             events.append(
                 {
-                    "id": str(reservation.id),
+                    "id": (
+                        str(reservation.reference) if isinstance(reservation.reference, int)
+                        # Opaque on purpose: the public page must not reveal that a booking recurs.
+                        else f"occurrence-{len(events)}"
+                    ),
                     "resource": resource_id,
                     "start": starts_at.isoformat(timespec="seconds"),
                     "end": ends_at.isoformat(timespec="seconds"),
@@ -349,18 +450,6 @@ def get_admin_calendar_data(
     """Build private calendar data and a paginated administrative history list."""
     history_equipment = _admin_filtered_equipment(filters)
     history_equipment_ids = [equipment.id for equipment in history_equipment]
-    if not history_equipment_ids:
-        return {
-            "startDate": filters.calendar_date.isoformat(),
-            "startsOn": filters.starts_on.isoformat(),
-            "endsOn": filters.ends_on.isoformat(),
-            "columns": [],
-            "events": [],
-            "details": {},
-            "reservations": [],
-            "pagination": {"page": 1, "pages": 0, "total": 0, "has_prev": False, "has_next": False},
-        }
-
     # History must retain reservations made before equipment was archived or
     # reservations were disabled. The default calendar, however, should only
     # show tools that can currently be reserved. An explicit equipment filter
@@ -383,36 +472,62 @@ def get_admin_calendar_data(
         filters.starts_on,
         filters.ends_on,
     )
-    total = db.session.scalar(db.select(db.func.count()).select_from(list_query.order_by(None).subquery()))
-    pages = max(1, (total + per_page - 1) // per_page) if total else 0
-    page = min(max(page, 1), pages) if pages else 1
-    list_reservations = list(
-        db.session.execute(
-            list_query.order_by(Reservation.starts_at.desc(), Reservation.id.desc())
-            .offset((page - 1) * per_page)
-            .limit(per_page)
+    series = list(db.session.scalars(db.select(ReservationSeries).options(
+        joinedload(ReservationSeries.user), joinedload(ReservationSeries.created_by_user),
+        joinedload(ReservationSeries.truncated_by_user),
+    )))
+    by_series = {}
+    by_replacement = {}
+    if series:
+        first_date = min(filters.starts_on, filters.calendar_date)
+        last_date = max(filters.ends_on, filters.calendar_date)
+        window_start, window_end = local_date_range_to_utc(first_date, last_date)
+        lookback = 1 + max(rule.duration_minutes for rule in series) // 1440
+        first_original = date.fromordinal(max(date.min.toordinal(), first_date.toordinal() - lookback))
+        exception = ReservationOccurrenceException
+        exceptions = db.session.scalars(
+            db.select(exception).options(joinedload(exception.actor))
+            .outerjoin(Reservation, Reservation.id == exception.replacement_reservation_id)
+            .where(or_(
+                exception.original_local_date.between(first_original, last_date),
+                and_(Reservation.starts_at < window_end, Reservation.ends_at > window_start),
+            ))
         )
-        .scalars()
-        .all()
+        for exception in exceptions:
+            by_series.setdefault(exception.series_id, {})[exception.original_local_date] = exception
+            if exception.replacement_reservation_id is not None:
+                by_replacement[exception.replacement_reservation_id] = exception
+    list_reservations = list(db.session.scalars(list_query))
+    list_generated = _admin_series_entries(
+        series, by_series, history_equipment, filters, filters.starts_on, filters.ends_on,
     )
+    history = sorted(
+        [(book.starts_at, _serialize_admin_reservation(book)) for book in list_reservations] + list_generated,
+        key=lambda item: (item[0], (isinstance(item[1]["id"], int), item[1]["id"])), reverse=True,
+    )
+    total = len(history)
+    pages = (total + per_page - 1) // per_page
+    page = min(max(page, 1), pages) if pages else 1
+    list_rows = [row for _, row in history[(page - 1) * per_page:page * per_page]]
 
+    calendar_start, calendar_end = local_date_range_to_utc(filters.calendar_date, filters.calendar_date)
     calendar_reservations = []
     if calendar_equipment_ids:
-        calendar_reservations = list(
-            db.session.execute(
-                _admin_reservation_query(
-                    filters,
-                    calendar_equipment_ids,
-                    filters.calendar_date,
-                    filters.calendar_date,
-                ).order_by(Reservation.starts_at, Reservation.id)
+        if filters.starts_on <= filters.calendar_date <= filters.ends_on:
+            calendar_reservations = sorted(
+                (book for book in list_reservations if book.equipment_id in calendar_equipment_ids
+                 and book.starts_at < calendar_end and book.ends_at > calendar_start),
+                key=lambda book: (book.starts_at, book.id),
             )
-            .scalars()
-            .all()
-        )
+        else:
+            calendar_reservations = list(db.session.scalars(_admin_reservation_query(
+                filters, calendar_equipment_ids, filters.calendar_date, filters.calendar_date,
+            ).order_by(Reservation.starts_at, Reservation.id)))
     calendar_rows = [_serialize_admin_reservation(reservation) for reservation in calendar_reservations]
-    list_rows = [_serialize_admin_reservation(reservation) for reservation in list_reservations]
-    displayed_ids = {row["id"] for row in calendar_rows + list_rows}
+    calendar_rows.extend(row for _, row in _admin_series_entries(
+        series, by_series, calendar_equipment, filters, filters.calendar_date, filters.calendar_date, calendar=True,
+    ))
+    displayed_ids = {row["id"] for row in calendar_rows + list_rows if isinstance(row["id"], int)}
     if displayed_ids:
         replacement_links = dict(
             db.session.execute(
@@ -426,14 +541,33 @@ def get_admin_calendar_data(
             if replacement_id is not None:
                 row["replaced_by_reservation_id"] = replacement_id
                 row["replaced_by_label"] = f"Reservation #{replacement_id}"
+            exception = by_replacement.get(row["id"])
+            if exception is not None:
+                series_label = f"Series occurrence on {exception.original_local_date}"
+                row["replaces_label"] = " · ".join(filter(None, (row["replaces_label"], series_label)))
+                if row["status"] == ACTIVE_STATUS:
+                    row["cutoff_reference"] = format_reservation_reference(
+                        SeriesOccurrenceRef(exception.series_id, exception.original_local_date),
+                    )
     details = {str(row["id"]): row for row in calendar_rows + list_rows}
+    events = []
+    for row in calendar_rows:
+        if row["equipment_id"] is not None:
+            events.append(_serialize_admin_calendar_event(row))
+        else:
+            for item in calendar_equipment:
+                if not _equipment_reservable(item):
+                    continue
+                event = _serialize_admin_calendar_event(row)
+                event.update(id=f"{row['id']}:{item.id}", resource=str(item.id), detailId=str(row["id"]))
+                events.append(event)
 
     return {
         "startDate": filters.calendar_date.isoformat(),
         "startsOn": filters.starts_on.isoformat(),
         "endsOn": filters.ends_on.isoformat(),
         "columns": [_serialize_admin_equipment(equipment) for equipment in calendar_equipment],
-        "events": [_serialize_admin_calendar_event(row) for row in calendar_rows],
+        "events": events,
         "details": details,
         "reservations": list_rows,
         "pagination": {
@@ -444,6 +578,74 @@ def get_admin_calendar_data(
             "has_next": page < pages,
         },
     }
+
+
+def _equipment_reservable(equipment: Equipment) -> bool:
+    return bool(
+        not equipment.is_archived and equipment.reservation_settings
+        and equipment.reservation_settings.reservations_enabled
+    )
+
+
+def _admin_series_entries(series, by_series, equipment, filters, starts_on, ends_on, *, calendar=False):
+    if filters.created_via not in (None, "admin"):
+        return []
+    starts_at, ends_at = local_date_range_to_utc(starts_on, ends_on)
+    items = {item.id: item for item in equipment}
+    has_reservable = any(_equipment_reservable(item) for item in equipment)
+    rows = []
+    now = _utc_now()
+    for rule in series:
+        if filters.user_id is not None and filters.user_id != rule.user_id:
+            continue
+        if rule.all_equipment:
+            if not has_reservable and (calendar or filters.area_id is not None or filters.equipment_id is not None):
+                continue
+        elif rule.equipment_id not in items:
+            continue
+        exceptions = by_series.get(rule.id, {})
+        occurrences = {
+            item.original_local_date: item for item in iter_occurrences(rule, starts_at, ends_at)
+        }
+        if not calendar or filters.status == CANCELED_STATUS:
+            for day in exceptions.keys() - occurrences.keys():
+                if day.toordinal() < starts_on.toordinal() - (1 + rule.duration_minutes // 1440) or day > ends_on:
+                    continue
+                occurrence = scheduled_occurrence_on(rule, day, include_cutoff=True)
+                if occurrence is not None and occurrence.starts_at < ends_at and occurrence.ends_at > starts_at:
+                    occurrences[day] = occurrence
+        for day, occurrence in occurrences.items():
+            exception = exceptions.get(day)
+            status = CANCELED_STATUS if exception is not None else ACTIVE_STATUS
+            if filters.status is not None and filters.status != status:
+                continue
+            if calendar and exception is not None and filters.status != CANCELED_STATUS:
+                continue
+            book = GeneratedReservation(rule, occurrence, exception)
+            row = _serialize_admin_reservation(book)
+            row["can_edit"] = status == ACTIVE_STATUS and not rule.all_equipment and book.starts_at > now
+            if status == ACTIVE_STATUS and book.starts_at > now:
+                row["cutoff_reference"] = book.id
+            rows.append((book.starts_at, row))
+        if calendar or filters.status == ACTIVE_STATUS or rule.truncated_at is None:
+            continue
+        cutoffs = [*(rule.previous_cutoffs or ()), {
+            "day": rule.cutoff_on.isoformat(), "at": rule.truncated_at.isoformat(),
+            "actor": rule.truncated_by_user.display_name if rule.truncated_by_user else "",
+        }]
+        for cutoff in cutoffs:
+            at = datetime.fromisoformat(cutoff["at"])
+            if not starts_at <= at < ends_at:
+                continue
+            audit = GeneratedReservation(rule, ScheduledOccurrence(date.fromisoformat(cutoff["day"]), at, at))
+            row = _serialize_admin_reservation(audit)
+            row.update(
+                id=f"cutoff:{rule.id}:{cutoff['day']}", status=CANCELED_STATUS, occurrence_reference=None, can_edit=False,
+                note=f"Canceled future occurrences from {cutoff['day']}. {rule.notes}",
+                canceled_by=cutoff["actor"],
+            )
+            rows.append((at, row))
+    return rows
 
 
 def _parse_admin_filter_date(value, default: date, label: str, warnings: list[str]) -> date:
@@ -575,13 +777,13 @@ def _serialize_admin_calendar_event(row: AdminReservationRow) -> dict:
     }
 
 
-def _serialize_admin_reservation(reservation: Reservation) -> AdminReservationRow:
+def _serialize_admin_reservation(reservation: Reservation | GeneratedReservation) -> AdminReservationRow:
     starts_local = utc_naive_to_local(reservation.starts_at)
     ends_local = utc_naive_to_local(reservation.ends_at)
     equipment = reservation.equipment
     settings = equipment.reservation_settings if equipment else None
     owner = reservation.owner_display_name
-    equipment_name = equipment.name if equipment else f"Equipment {reservation.equipment_id}"
+    equipment_name = equipment.name if equipment else "All equipment"
     note = reservation.notes or ""
     calendar_label = f"{equipment_name}: {owner}"
     if note:
@@ -592,7 +794,7 @@ def _serialize_admin_reservation(reservation: Reservation) -> AdminReservationRo
         "equipment": equipment_name,
         "area": equipment.area.name if equipment and equipment.area else "",
         "equipment_archived": bool(equipment and equipment.is_archived),
-        "reservations_disabled": settings is None or not settings.reservations_enabled,
+        "reservations_disabled": equipment is not None and (settings is None or not settings.reservations_enabled),
         "user": owner,
         "reservation_type": reservation.reservation_type,
         "starts_at": starts_local.replace(tzinfo=None).isoformat(timespec="seconds"),
@@ -616,33 +818,15 @@ def _serialize_admin_reservation(reservation: Reservation) -> AdminReservationRo
             f"Reservation #{reservation.replaces_reservation_id}" if reservation.replaces_reservation_id else ""
         ),
         "replaced_by_reservation_id": None,
-        "replaced_by_label": "",
+        "replaced_by_label": reservation.replaced_by_label if isinstance(reservation, GeneratedReservation) else "",
         "override_codes": reservation.overridden_policy_codes or [],
         "note": note,
         "calendar_label": calendar_label,
+        "occurrence_reference": reservation.id if isinstance(reservation, GeneratedReservation) else None,
+        "cutoff_reference": None,
+        "can_edit": reservation.status == ACTIVE_STATUS,
     }
 
 
 def _format_local_datetime_label(value: datetime) -> str:
     return f"{value.strftime('%Y-%m-%d')} {value.strftime('%I:%M %p').lstrip('0')}"
-
-
-def _active_reservations_for_window(
-    equipment_id: int,
-    starts_at: datetime,
-    ends_at: datetime,
-) -> list[Reservation]:
-    return list(
-        db.session.execute(
-            db.select(Reservation)
-            .filter(
-                Reservation.equipment_id == equipment_id,
-                Reservation.status == ACTIVE_STATUS,
-                Reservation.starts_at < ends_at,
-                Reservation.ends_at > starts_at,
-            )
-            .order_by(Reservation.starts_at)
-        )
-        .scalars()
-        .all()
-    )

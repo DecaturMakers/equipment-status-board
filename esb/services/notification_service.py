@@ -136,6 +136,8 @@ def queue_notification(
     notification_type: str,
     target: str,
     payload: dict | None = None,
+    *,
+    commit: bool = True,
 ) -> PendingNotification:
     """Insert a notification into the queue for background delivery.
 
@@ -160,6 +162,8 @@ def queue_notification(
         status='pending',
     )
     db.session.add(notification)
+    if not commit:
+        return notification
     db.session.commit()
 
     log_mutation('notification.queued', 'system', {
@@ -218,7 +222,14 @@ def _refresh_static_reservations() -> None:
         logger.warning('Periodic static reservation refresh failed', exc_info=True)
 
 
-def queue_member_reservation_notification(reservation: Reservation, event_type: str) -> str | None:
+def _reservation_notification_url() -> str:
+    base_url = current_app.config.get('ESB_BASE_URL', '').rstrip('/')
+    return f'{base_url}/reservations/' if base_url else ''
+
+
+def queue_member_reservation_notification(
+    reservation: Reservation, event_type: str, *, commit: bool = True,
+) -> str | None:
     """Queue a member reservation DM; return a non-fatal warning on failure."""
     if reservation.reservation_type == RESERVATION_TYPE_ADMIN_HOLD:
         return None
@@ -226,7 +237,6 @@ def queue_member_reservation_notification(reservation: Reservation, event_type: 
         return 'Reservation was saved, but Slack notifications are not configured.'
 
     equipment = reservation.equipment
-    base_url = current_app.config.get('ESB_BASE_URL', '').rstrip('/')
     recipient = reservation.user.email if reservation.user else reservation.slack_user_id
     payload = {
         'event_type': event_type,
@@ -239,13 +249,14 @@ def queue_member_reservation_notification(reservation: Reservation, event_type: 
         'starts_at_label': utc_naive_to_local(reservation.starts_at).strftime('%Y-%m-%d %I:%M %p %Z'),
         'ends_at_label': utc_naive_to_local(reservation.ends_at).strftime('%Y-%m-%d %I:%M %p %Z'),
         'note': reservation.notes or '',
-        'reservation_url': f'{base_url}/reservations/' if base_url else '',
+        'reservation_url': _reservation_notification_url(),
     }
     try:
         queue_notification(
             notification_type='slack_dm',
             target=recipient,
             payload=payload,
+            commit=commit,
         )
     except Exception:
         logger.exception(
@@ -255,6 +266,23 @@ def queue_member_reservation_notification(reservation: Reservation, event_type: 
         )
         return 'Reservation was saved, but its Slack notification could not be queued.'
     return None
+
+
+def queue_member_series_notification(series, event_type: str, schedule: str) -> None:
+    """Add a single series summary to the same transaction as the mutation."""
+    if series.user_id is None or not current_app.config.get("SLACK_BOT_TOKEN"):
+        return
+    owner = series.user
+    equipment = series.equipment
+    queue_notification("slack_dm", owner.email, {
+        "event_type": event_type,
+        "series_id": series.id,
+        "recipient_email": owner.email,
+        "recipient_username": owner.username,
+        "equipment_name": equipment.name if equipment is not None else "All equipment",
+        "schedule": schedule,
+        "reservation_url": _reservation_notification_url(),
+    }, commit=False)
 
 
 def get_pending_notifications(batch_size: int = DEFAULT_BATCH_SIZE) -> list[PendingNotification]:
@@ -563,6 +591,12 @@ def _format_slack_message(payload: dict) -> tuple[str, list | None]:
         if old_eta:
             eta_text = f'ETA updated: {old_eta} -> {eta}'
         text = f'{_ETA_PREFIX}ETA update: *{equipment_name}* ({area_name})\n{eta_text}'
+
+    elif event_type in {'reservation_series_created', 'reservation_series_truncated'}:
+        action = "created" if event_type == "reservation_series_created" else "shortened"
+        text = f":calendar: Your recurring reservation for *{equipment_name}* was {action}.\n{payload['schedule']}"
+        if payload.get('reservation_url'):
+            text += f"\nView reservations: {payload['reservation_url']}"
 
     elif event_type in {'reservation_created', 'reservation_updated', 'reservation_canceled'}:
         action = {

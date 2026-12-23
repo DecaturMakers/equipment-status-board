@@ -35,7 +35,7 @@
     };
 
     const reservationActionUrl = (template, reservationId) => (
-        template.replace('/0/', `/${reservationId}/`)
+        template.replace('/0/', `/${encodeURIComponent(reservationId)}/`)
     );
 
     const showDetails = (reservationId) => {
@@ -60,8 +60,21 @@
         actions.classList.toggle('d-none', reservation.status !== 'active');
         const edit = modalElement.querySelector('[data-reservation-edit]');
         const cancel = modalElement.querySelector('[data-reservation-cancel]');
-        edit.href = reservationActionUrl(modalElement.dataset.editUrlTemplate, reservation.id);
-        cancel.action = reservationActionUrl(modalElement.dataset.cancelUrlTemplate, reservation.id);
+        const cutoff = modalElement.querySelector('[data-reservation-cutoff]');
+        edit.classList.toggle('d-none', !reservation.can_edit);
+        const occurrence = reservation.occurrence_reference;
+        edit.href = reservationActionUrl(
+            occurrence ? modalElement.dataset.occurrenceEditUrl : modalElement.dataset.editUrlTemplate,
+            occurrence || reservation.id
+        );
+        cancel.action = reservationActionUrl(
+            occurrence ? modalElement.dataset.occurrenceCancelUrl : modalElement.dataset.cancelUrlTemplate,
+            occurrence || reservation.id
+        );
+        cutoff.classList.toggle('d-none', !reservation.cutoff_reference);
+        if (reservation.cutoff_reference) {
+            cutoff.action = reservationActionUrl(modalElement.dataset.occurrenceCancelUrl, reservation.cutoff_reference);
+        }
         modal.show();
     };
 
@@ -103,7 +116,7 @@
         headerHeight: 34,
         onEventClick: (args) => {
             const eventId = typeof args.e.id === 'function' ? args.e.id() : args.e.data.id;
-            showDetails(eventId);
+            showDetails(args.e.data.detailId || eventId);
         },
     });
     calendar.init();
