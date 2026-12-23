@@ -3,7 +3,7 @@
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from esb.utils.exceptions import ValidationError
+from esb.utils.exceptions import InvalidLocalTime, ValidationError
 
 
 # Reservations are scheduled and displayed in the makerspace's local time.
@@ -50,7 +50,7 @@ def local_datetime_to_utc(start_date: date, start_time: time) -> datetime:
             candidates.append(candidate)
     offsets = {candidate.utcoffset() for candidate in candidates}
     if not candidates:
-        raise ValidationError("This local time does not exist because of daylight saving time.")
+        raise InvalidLocalTime("This local time does not exist because of daylight saving time.")
     if len(offsets) > 1:
-        raise ValidationError("This local time is ambiguous because of daylight saving time.")
+        raise InvalidLocalTime("This local time is ambiguous because of daylight saving time.")
     return candidates[0].astimezone(UTC)

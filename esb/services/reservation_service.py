@@ -15,10 +15,12 @@ from esb.models.reservation import (
     RESERVATION_TYPES,
     Reservation,
 )
+from esb.models.reservation_series import ReservationOccurrenceException, ReservationSeries
 from esb.models.user import User
 from esb.services import reservation_policy
 from esb.utils.exceptions import ValidationError
 from esb.utils.logging import log_mutation
+from esb.utils.reservation_refs import SeriesOccurrenceRef
 from esb.utils.timezones import to_utc_naive, utc_now_naive
 
 ACTIVE_STATUS = RESERVATION_STATUS_ACTIVE
@@ -110,7 +112,7 @@ def preview_admin_reservation(
             owner_slack_display_name = original.slack_display_name
             reservation_type = RESERVATION_TYPE_MEMBER
 
-    _validate_admin_reservation_request(
+    validate_admin_reservation_request(
         owner_user_id=owner_user_id,
         owner_slack_user_id=owner_slack_user_id,
         owner_slack_display_name=owner_slack_display_name,
@@ -197,6 +199,15 @@ def _persist_admin_reservation(
     """Revalidate and persist an admin create or replacement transaction."""
     original = None
     if replacement_reservation_id is not None:
+        original_equipment_id = db.session.scalar(
+            db.select(Reservation.equipment_id).where(Reservation.id == replacement_reservation_id)
+        )
+        series_equipment_id = db.session.scalar(
+            db.select(ReservationSeries.equipment_id)
+            .join(ReservationOccurrenceException)
+            .where(ReservationOccurrenceException.replacement_reservation_id == replacement_reservation_id)
+        )
+        lock_reservation_equipment({equipment_id, original_equipment_id, series_equipment_id} - {None})
         original = _get_reservation(replacement_reservation_id, for_update=True)
         if original.status == CANCELED_STATUS:
             raise ValidationError("Reservation is already canceled")
@@ -209,7 +220,7 @@ def _persist_admin_reservation(
         owner_user_id = None
         reservation_type = RESERVATION_TYPE_MEMBER
 
-    _validate_admin_reservation_request(
+    validate_admin_reservation_request(
         owner_user_id=owner_user_id,
         owner_slack_user_id=owner_slack_user_id,
         owner_slack_display_name=owner_slack_display_name,
@@ -251,6 +262,15 @@ def _persist_admin_reservation(
         original.status = CANCELED_STATUS
         original.canceled_at = _utc_now()
         original.canceled_by_user_id = actor.id
+        exception = db.session.scalar(
+            db.select(ReservationOccurrenceException)
+            .where(ReservationOccurrenceException.replacement_reservation_id == original.id)
+            .with_for_update().execution_options(populate_existing=True)
+        )
+        if exception is not None:
+            exception.replacement_reservation_id = reservation.id
+            exception.changed_at = original.canceled_at
+            exception.actor_user_id = actor.id
     db.session.commit()
     _queue_static_refresh("reservation_replaced" if original is not None else "reservation_created")
 
@@ -308,6 +328,7 @@ def evaluate_reservation_request(
     actor_user_id: int | None,
     lock_equipment: bool = False,
     exclude_reservation_id: int | None = None,
+    exclude_occurrence: SeriesOccurrenceRef | None = None,
 ) -> reservation_policy.ReservationValidationResult:
     """Evaluate a request and return all policy violations without persisting.
 
@@ -318,7 +339,7 @@ def evaluate_reservation_request(
     """
     actor = _get_user(actor_user_id, label="actor") if actor_user_id is not None else None
     can_override_policy = bool(actor and actor.role in reservation_policy.RESERVATION_POLICY_OVERRIDE_ROLES)
-    equipment = _get_equipment(equipment_id, for_update=lock_equipment)
+    equipment = get_reservation_equipment(equipment_id, for_update=lock_equipment)
     starts_at = to_utc_naive(starts_at_utc)
     ends_at = starts_at + timedelta(minutes=duration_minutes)
     validated = reservation_policy.ValidatedReservation(
@@ -333,6 +354,7 @@ def evaluate_reservation_request(
         duration_minutes=duration_minutes,
         now=_utc_now(),
         exclude_reservation_id=exclude_reservation_id,
+        exclude_occurrence=exclude_occurrence,
         lock_conflicts=lock_equipment,
     )
     return reservation_policy.ReservationValidationResult(
@@ -416,6 +438,9 @@ def cancel_reservation(
     Pass ``commit=False`` to compose cancellation with other reservation work
     in one transaction.
     """
+    equipment_id = db.session.scalar(db.select(Reservation.equipment_id).where(Reservation.id == reservation_id))
+    if equipment_id is not None:
+        lock_reservation_equipment({equipment_id})
     reservation = _get_reservation(reservation_id, for_update=True)
 
     actor = _get_user(actor_user_id, label="actor") if actor_user_id is not None else None
@@ -451,12 +476,20 @@ def cancel_reservation(
     return reservation
 
 
-def _get_equipment(equipment_id: int, *, for_update: bool) -> Equipment:
+def lock_reservation_equipment(equipment_ids: set[int] | None = None) -> None:
+    """Lock equipment in primary key order. None locks the full insertion range."""
+    query = db.select(Equipment.id).order_by(Equipment.id)
+    if equipment_ids is not None:
+        query = query.where(Equipment.id.in_(equipment_ids))
+    list(db.session.scalars(query.with_for_update()))
+
+
+def get_reservation_equipment(equipment_id: int, *, for_update: bool) -> Equipment:
     query = (
         db.select(Equipment).options(joinedload(Equipment.reservation_settings)).filter(Equipment.id == equipment_id)
     )
     if for_update:
-        query = query.with_for_update()
+        query = query.with_for_update().execution_options(populate_existing=True)
     equipment = db.session.execute(query).scalar_one_or_none()
     if equipment is None:
         raise ValidationError(f"Equipment with id {equipment_id} not found")
@@ -473,7 +506,11 @@ def _get_reservation(reservation_id: int, *, for_update: bool) -> Reservation:
         .filter(Reservation.id == reservation_id)
     )
     if for_update:
-        query = query.with_for_update()
+        # Equipment is already locked. Avoid locking the nullable joined owner.
+        query = (
+            db.select(Reservation).where(Reservation.id == reservation_id)
+            .with_for_update().execution_options(populate_existing=True)
+        )
     reservation = db.session.execute(query).scalar_one_or_none()
     if reservation is None:
         raise ValidationError(f"Reservation with id {reservation_id} not found")
@@ -487,7 +524,7 @@ def _get_user(user_id: int, *, label: str) -> User:
     return user
 
 
-def _validate_admin_reservation_request(
+def validate_admin_reservation_request(
     *,
     owner_user_id: int | None,
     owner_slack_user_id: str | None = None,

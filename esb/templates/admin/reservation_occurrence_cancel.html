@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+
+{% block title %}Cancel Occurrence - Equipment Status Board{% endblock %}
+
+{% block content %}
+{% include 'components/_admin_nav.html' %}
+<div class="row justify-content-center">
+    <div class="col-lg-7">
+        {% if cutoff %}
+        <h1 class="h3">Cancel This and Following</h1>
+        <p>The cutoff uses the original occurrence date, {{ day }}. Completed and in-progress bookings stay in place.</p>
+        <p>{% if cutoff.count is none %}All following occurrences will be canceled.{% else %}{{ cutoff.count }} occurrence{{ '' if cutoff.count == 1 else 's' }} will be canceled.{% endif %}</p>
+        {% if cutoff.examples %}<ul>{% for start in cutoff.examples %}<li>{{ local_time(start).strftime("%Y-%m-%d %I:%M %p %Z") }}</li>{% endfor %}</ul>{% endif %}
+        {% else %}
+        <h1 class="h3">Cancel Occurrence</h1>
+        <p>{{ reservation.equipment.name if reservation.equipment else "All equipment" }} on {{ day }} at {{ local_time(reservation.starts_at).strftime("%I:%M %p %Z") }}.</p>
+        <p>This will release the selected occurrence.</p>
+        {% endif %}
+        <form method="POST" data-submit-once>
+            {{ form.hidden_tag() }}
+            <input type="hidden" name="scope" value="{{ scope }}">
+            {{ form.submit(class="btn btn-danger") }}
+            <a class="btn btn-outline-secondary" href="{{ url_for('admin.list_reservations') }}">Keep reservation</a>
+        </form>
+    </div>
+</div>
+{% endblock %}

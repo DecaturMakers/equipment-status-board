@@ -38,13 +38,15 @@ If your requested time is unavailable or does not meet the equipment reservation
 
 1. Enter `/esb-reserve` in Slack.
 2. Select **My reservations**.
-3. To cancel a reservation, select **Cancel reservation**.
-4. Review the reservation details.
-5. Select **Cancel reservation** to confirm.
+3. Use **Next** and **Previous** to move through your bookings.
+4. Select **Cancel** beside the booking you want to release.
+5. Review the details and select **Cancel it**.
 
 ![Slack My Reservations window showing an upcoming reservation and its cancel action](images/reservations-cancel-form.png){ .docs-screenshot-compact }
 
 You can cancel only an active reservation that belongs to your Slack identity or linked ESB account. If staff later creates an ESB account for you, reservations you made previously through Slack still appear here. Slack confirms when the reservation is canceled.
+
+For a repeating booking, **Cancel** releases the selected occurrence. Ask a technician or staff member to manage the series.
 {% endif %}
 
 ## Manage Reservations
@@ -72,11 +74,25 @@ An active reservation can be edited or canceled. A canceled reservation remains 
 
 An administrative hold blocks a time without assigning the reservation to a member. All administrative reservations and holds require a note.
 
+### Create a Reservation Series
+
+On the new reservation form, choose **Weekly**, **Monthly by date**, or **Monthly by weekday** under **Repeat**. The first booking sets the repeat day and local start time. Choose **Through a date** to include bookings through the last date you enter, or **Until canceled** for a standing slot.
+
+A monthly booking on the 31st uses the last day in shorter months and returns to the 31st in longer months. A booking on the fifth Monday uses the last Monday in months with four Mondays. ESB skips occurrences whose local start falls in a daylight-saving gap or repeated hour.
+
+For a recurring admin hold, choose **All equipment** to reserve every item with reservations enabled. Equipment that becomes reservable later inherits the hold.
+
+Review the dates and policy warnings before selecting **Create series**. For conflicts with existing individual bookings, skip the entire date or explicitly approve the overlap. ESB also checks the new series against other recurring series for the next six months. You must approve any overlap it finds. Overlaps between two series after that point are not checked.
+
 ### Edit or Cancel a Reservation
 
 To edit an active reservation, select **Edit**, update the fields, review the changes, and confirm the replacement reservation. The system cancels the previous reservation and preserves it in the history.
 
 To cancel an active reservation, select **Cancel**, then confirm the cancellation. You cannot edit or cancel a reservation that is already canceled.
+
+For a series, **Edit** moves one future occurrence and **Cancel** releases one. Use **Cancel this and following** to end the series from the selected booking's original date, even if that booking moved. Completed and in-progress bookings remain in the history.
+
+An action on an all-equipment occurrence releases every covered item for that date. To reschedule it, cancel the occurrence and create a new all-equipment hold with **Through a date** set to the new start date.
 
 ## Configure Reservation Policies
 

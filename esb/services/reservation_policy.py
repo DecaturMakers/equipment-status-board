@@ -3,11 +3,11 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from esb.extensions import db
 from esb.models.equipment import Equipment
 from esb.models.equipment_reservation_settings import EquipmentReservationSettings
-from esb.models.reservation import RESERVATION_STATUS_ACTIVE, Reservation
+from esb.services.reservation_occurrences import list_effective_reservations
 from esb.utils.exceptions import ValidationError
+from esb.utils.reservation_refs import ReservationReference, SeriesOccurrenceRef
 from esb.utils.timezones import utc_naive_to_local
 
 RESERVATION_POLICY_OVERRIDE_ROLES = ("staff", "technician")
@@ -65,6 +65,7 @@ class ReservationViolation:
     code: str
     message: str
     overridable: bool = False
+    conflicting_references: tuple[ReservationReference, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -162,46 +163,62 @@ def collect_reservation_violations(
     duration_minutes: int,
     now: datetime,
     exclude_reservation_id: int | None = None,
+    exclude_occurrence: SeriesOccurrenceRef | None = None,
     lock_conflicts: bool = False,
 ) -> list[ReservationViolation]:
-    violations = _collect_equipment_violations(equipment)
-    settings = equipment.reservation_settings
-    if settings is None or violations:
-        return violations
-
-    validate_settings(settings)
-    violations.extend(_collect_duration_violations(duration_minutes, settings))
-    violations.extend(_collect_start_time_violations(starts_at, settings, now))
+    equipment_violations = collect_equipment_violations(equipment)
+    if equipment_violations:
+        return equipment_violations
+    violations = _collect_schedule_violations(equipment.reservation_settings, starts_at, duration_minutes, now)
     if duration_minutes <= 0:
         return violations
 
-    conflict_query = db.select(Reservation).filter(
-        Reservation.equipment_id == equipment.id,
-        Reservation.status == RESERVATION_STATUS_ACTIVE,
-        Reservation.starts_at < ends_at,
-        Reservation.ends_at > starts_at,
+    conflicts = list_effective_reservations(
+        equipment, starts_at, ends_at, exclude_reservation_id=exclude_reservation_id,
+        exclude_occurrence=exclude_occurrence, for_update=lock_conflicts,
     )
-    if exclude_reservation_id is not None:
-        conflict_query = conflict_query.filter(Reservation.id != exclude_reservation_id)
-    if lock_conflicts:
-        # Use a locking/current read during persistence revalidation. On
-        # MariaDB's default REPEATABLE READ isolation, an ordinary SELECT could
-        # otherwise reuse the earlier preview snapshot after waiting for the
-        # equipment lock and miss a concurrently committed reservation.
-        conflict_query = conflict_query.with_for_update()
-    conflict = db.session.execute(conflict_query.order_by(Reservation.starts_at)).scalars().first()
-    if conflict is not None:
+    if conflicts:
         violations.append(
             ReservationViolation(
                 code=VIOLATION_CONFLICT,
                 message="Reservation overlaps an existing reservation",
                 overridable=True,
+                conflicting_references=tuple(conflict.reference for conflict in conflicts),
             )
         )
     return violations
 
 
-def _collect_equipment_violations(equipment: Equipment) -> list[ReservationViolation]:
+def collect_schedule_violations(
+    equipment: Equipment,
+    starts_at: datetime,
+    duration_minutes: int,
+    now: datetime,
+    *,
+    exceeds_maximum_advance: bool = False,
+) -> list[ReservationViolation]:
+    """Check equipment, duration and local start policies for a schedule."""
+    return collect_equipment_violations(equipment) or _collect_schedule_violations(
+        equipment.reservation_settings, starts_at, duration_minutes, now,
+        exceeds_maximum_advance=exceeds_maximum_advance,
+    )
+
+
+def _collect_schedule_violations(
+    settings: EquipmentReservationSettings,
+    starts_at: datetime,
+    duration_minutes: int,
+    now: datetime,
+    *,
+    exceeds_maximum_advance: bool = False,
+) -> list[ReservationViolation]:
+    validate_settings(settings)
+    violations = _collect_duration_violations(duration_minutes, settings)
+    violations.extend(_collect_start_time_violations(starts_at, settings, now, exceeds_maximum_advance))
+    return violations
+
+
+def collect_equipment_violations(equipment: Equipment) -> list[ReservationViolation]:
     if equipment.is_archived:
         return [
             ReservationViolation(
@@ -270,6 +287,7 @@ def _collect_start_time_violations(
     starts_at: datetime,
     settings: EquipmentReservationSettings,
     now: datetime,
+    exceeds_maximum_advance: bool,
 ) -> list[ReservationViolation]:
     violations = []
     if starts_at < now:
@@ -279,7 +297,7 @@ def _collect_start_time_violations(
                 "Reservation cannot start in the past",
             )
         )
-    if starts_at < now + timedelta(minutes=settings.min_advance_notice_minutes):
+    if starts_at - now < timedelta(minutes=settings.min_advance_notice_minutes):
         violations.append(
             ReservationViolation(
                 VIOLATION_MIN_ADVANCE_NOTICE,
@@ -287,7 +305,7 @@ def _collect_start_time_violations(
                 True,
             )
         )
-    if starts_at > now + timedelta(minutes=settings.max_advance_notice_minutes):
+    if exceeds_maximum_advance or starts_at - now > timedelta(minutes=settings.max_advance_notice_minutes):
         violations.append(
             ReservationViolation(
                 VIOLATION_MAX_ADVANCE_NOTICE,

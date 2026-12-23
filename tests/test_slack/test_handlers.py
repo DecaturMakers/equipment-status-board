@@ -375,8 +375,8 @@ class TestEsbReserveCommand:
         assert input_blocks['reservation_notes_block']['element']['multiline'] is True
         assert input_blocks['reservation_notes_block']['label']['text'] == 'Note'
 
-    def test_availability_modal_groups_bookings_by_start_day(self):
-        """Flow 2: midnight-crossing reservations appear only on their start day."""
+    def test_availability_modal_includes_both_days_of_an_overnight_booking(self):
+        """A booking that crosses midnight is visible on both affected days."""
         from esb.slack.reservation_forms import build_reservation_availability_modal
         from esb.utils.timezones import MAKERSPACE_TIMEZONE
 
@@ -418,9 +418,22 @@ class TestEsbReserveCommand:
             block for block in modal['blocks']
             if block.get('block_id') == 'reservation_booked_day_1_block'
         ][0]
-        assert 'Unavailable: 11:30 PM-12:30 AM' in today_block['text']['text']
-        assert 'Unavailable: 11:30 PM-12:30 AM' not in tomorrow_block['text']['text']
-        assert 'No existing reservations' in tomorrow_block['text']['text']
+        assert 'Unavailable: 11:30 PM-12:00 AM' in today_block['text']['text']
+        assert 'Unavailable: 12:00 AM-12:30 AM' in tomorrow_block['text']['text']
+
+    def test_availability_modal_keeps_dense_schedules_within_section_limits(self):
+        from esb.slack.reservation_forms import build_reservation_availability_modal
+
+        now = datetime(2027, 6, 1, 12, tzinfo=UTC)
+        modal = build_reservation_availability_modal({
+            "id": self.laser.id, "name": self.laser.name,
+            "min_advance_notice_minutes": 120, "max_advance_notice_minutes": 14 * 1440,
+            "min_duration_minutes": 30, "max_duration_minutes": 120, "slot_granularity_minutes": 30,
+            "reservations": [{"starts_at": now.isoformat(), "ends_at": (now + timedelta(hours=1)).isoformat()}] * 200,
+        }, now=now)
+        sections = [block["text"]["text"] for block in modal["blocks"] if block["type"] == "section"]
+        assert all(len(section) <= 3000 for section in sections)
+        assert any("More bookings appear" in section for section in sections)
 
     def test_availability_modal_defaults_follow_reservation_settings(self):
         """Flow 2: default picker times align to the tool's configured policy."""

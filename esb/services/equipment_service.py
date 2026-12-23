@@ -185,9 +185,7 @@ def archive_equipment(equipment_id: int, archived_by: str) -> Equipment:
     Raises:
         ValidationError: if equipment not found or already archived.
     """
-    equipment = db.session.get(Equipment, equipment_id)
-    if equipment is None:
-        raise ValidationError(f'Equipment with id {equipment_id} not found')
+    equipment = get_equipment(equipment_id, for_update=True)
 
     if equipment.is_archived:
         raise ValidationError(f'Equipment {equipment.name!r} is already archived')
@@ -224,13 +222,19 @@ def list_equipment(area_id: int | None = None) -> list[Equipment]:
     return list(db.session.execute(query).scalars().all())
 
 
-def get_equipment(equipment_id: int) -> Equipment:
+def get_equipment(equipment_id: int, *, for_update: bool = False) -> Equipment:
     """Get a single equipment record by ID.
 
     Raises:
         ValidationError: if equipment not found.
     """
-    equipment = db.session.get(Equipment, equipment_id)
+    if for_update:
+        equipment = db.session.scalar(
+            db.select(Equipment).where(Equipment.id == equipment_id)
+            .with_for_update().execution_options(populate_existing=True)
+        )
+    else:
+        equipment = db.session.get(Equipment, equipment_id)
     if equipment is None:
         raise ValidationError(f'Equipment with id {equipment_id} not found')
     return equipment
@@ -271,7 +275,7 @@ def update_equipment_reservation_settings(
     slot_granularity_minutes: int,
 ) -> EquipmentReservationSettings:
     """Create or update the reservation policy for active equipment."""
-    equipment = get_equipment(equipment_id)
+    equipment = get_equipment(equipment_id, for_update=True)
     if equipment.is_archived:
         raise ValidationError(f"Equipment {equipment.name!r} is archived")
 
@@ -286,7 +290,11 @@ def update_equipment_reservation_settings(
         slot_granularity_minutes=slot_granularity_minutes,
     )
 
-    settings = equipment.reservation_settings
+    settings = db.session.scalar(
+        db.select(EquipmentReservationSettings)
+        .where(EquipmentReservationSettings.equipment_id == equipment_id)
+        .with_for_update().execution_options(populate_existing=True)
+    )
     duplicate = db.session.execute(
         db.select(EquipmentReservationSettings).filter(
             EquipmentReservationSettings.reservation_slug == slug,
