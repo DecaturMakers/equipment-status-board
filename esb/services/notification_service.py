@@ -129,6 +129,9 @@ def _refresh_mac_status() -> None:
         _last_mac_refresh = now
         _do_mac_refresh()
     except Exception:
+        # A failed flush/commit leaves the session unusable until it is rolled
+        # back; without this, the next poll raises PendingRollbackError (#97).
+        db.session.rollback()
         logger.warning('MAC refresh failed', exc_info=True)
 
 
@@ -753,6 +756,13 @@ def run_worker_loop(poll_interval: int = 30) -> None:
                 'Error in worker polling loop (failure #%d, backoff %ds)',
                 consecutive_poll_failures, backoff, exc_info=True,
             )
+            # Reset the session so a failed transaction cannot make every later
+            # poll raise PendingRollbackError (#97). Guarded because an exception
+            # escaping this handler would kill the worker.
+            try:
+                db.session.rollback()
+            except Exception:
+                logger.error('Rollback after worker polling error failed', exc_info=True)
             if not _shutdown:
                 time.sleep(backoff)
                 continue

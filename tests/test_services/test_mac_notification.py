@@ -3,6 +3,8 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from sqlalchemy import event
+from sqlalchemy.exc import OperationalError
 
 from esb.extensions import db
 from esb.models.machine_status import MachineStatus
@@ -134,3 +136,74 @@ class TestMacClear404:
         updated = notification_service.mark_failed(notif.id, 'gone', permanent=True)
         assert updated.status == 'failed'
         assert updated.next_retry_at is None
+
+
+@pytest.fixture
+def machine_status_update_fails(mac_url, monkeypatch):
+    """Make the first UPDATE of machine_status fail in the DB, as a deadlock would.
+
+    The error is raised inside a real flush, so the session is left in a genuine
+    failed transaction rather than a mocked one.
+    """
+    monkeypatch.setattr(notification_service, '_last_mac_refresh', None)
+    db.session.add(MachineStatus(machine_name='planer', status='idle'))
+    db.session.commit()
+    failures = []
+
+    def _fail_once(conn, cursor, statement, parameters, context, executemany):
+        if not failures and statement.startswith('UPDATE machine_status'):
+            failures.append(statement)
+            raise OperationalError(statement, parameters, Exception('Deadlock found'))
+
+    engine = db.engine
+    event.listen(engine, 'before_cursor_execute', _fail_once)
+    with patch('esb.services.mac_service.fetch_all_status',
+               return_value=[{**_status_dict('planer'), 'status': 'in_use'}]):
+        yield failures
+    event.remove(engine, 'before_cursor_execute', _fail_once)
+
+
+def _run_worker_iterations(count):
+    """Run the worker loop for ``count`` iterations; return its sleep durations."""
+    sleeps = []
+
+    def _sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) >= count:
+            raise KeyboardInterrupt
+
+    with patch('esb.services.notification_service.time.sleep', side_effect=_sleep), \
+         patch('esb.services.notification_service.signal'):
+        with pytest.raises(KeyboardInterrupt):
+            notification_service.run_worker_loop(poll_interval=5)
+    return sleeps
+
+
+class TestSessionRollback:
+    """Issue #97: a DB failure must not leave the worker's session wedged."""
+
+    def test_mac_refresh_db_error_leaves_session_usable(self, machine_status_update_fails):
+        notification_service._refresh_mac_status()
+        assert len(machine_status_update_fails) == 1
+        # Raises PendingRollbackError if the session was not rolled back.
+        assert notification_service.get_pending_notifications() == []
+
+    def test_worker_polls_normally_after_mac_refresh_db_error(self, machine_status_update_fails):
+        sleeps = _run_worker_iterations(3)
+        assert len(machine_status_update_fails) == 1
+        assert sleeps == [5, 5, 5]  # never enters poll-failure backoff
+
+    def test_outer_handler_rolls_back(self, machine_status_update_fails):
+        # Call the refresh core directly so the DB error reaches the outer handler.
+        with patch.object(notification_service, '_refresh_mac_status',
+                          side_effect=notification_service._do_mac_refresh):
+            sleeps = _run_worker_iterations(3)
+        assert len(machine_status_update_fails) == 1
+        assert sleeps == [10, 5, 5]  # one backoff, then recovered
+
+    def test_outer_handler_survives_rollback_failure(self, app):
+        with patch.object(notification_service, 'get_pending_notifications',
+                          side_effect=RuntimeError('DB down')), \
+             patch.object(db.session, 'rollback', side_effect=RuntimeError('rollback failed')):
+            sleeps = _run_worker_iterations(2)
+        assert sleeps == [10, 20]
